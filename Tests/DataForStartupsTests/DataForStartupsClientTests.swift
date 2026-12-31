@@ -139,6 +139,7 @@ final class DataForStartupsClientTests: XCTestCase {
               "title": "Startup Directories",
               "description": "Verified startup launch directories",
               "schema_family": "directory",
+              "access": "free",
               "fields": ["id", "name", "url"],
               "updated_at": "2026-12-22"
             },
@@ -147,6 +148,7 @@ final class DataForStartupsClientTests: XCTestCase {
               "title": "X Launches",
               "description": "Startup launches on X",
               "schema_family": "x_launch",
+              "access": "free",
               "fields": ["id", "likes", "views"],
               "updated_at": "2026-12-22"
             },
@@ -155,6 +157,7 @@ final class DataForStartupsClientTests: XCTestCase {
               "title": "OSS Perks",
               "description": "Open source perks",
               "schema_family": "perk",
+              "access": "free",
               "fields": ["id", "provider", "value_usd"],
               "updated_at": "2026-12-22"
             }
@@ -168,6 +171,7 @@ final class DataForStartupsClientTests: XCTestCase {
           "title": "Startup Directories",
           "description": "Verified startup launch directories",
           "schema_family": "directory",
+          "access": "free",
           "updated_at": "2026-12-22",
           "fields": [
             {
@@ -201,6 +205,39 @@ final class DataForStartupsClientTests: XCTestCase {
             transport.requests[1].url.absoluteString,
             "https://api.dataforstartups.io/v1/datasets/startup-directories"
         )
+    }
+
+    func testUnknownDatasetFamilyAndAccessAreKept() async throws {
+        let transport = MockHTTPTransport(responses: [
+            jsonResponse(json: """
+            {"datasets":[{"id":"moon-bases","title":"Moon bases","description":"","schema_family":"moon_base",\
+            "access":"invite_only","fields":["id"],"updated_at":"2026-12-31"}]}
+            """),
+            jsonResponse(json: """
+            {"dataset":"moon-bases","title":"Moon bases","description":"","schema_family":"ugc",\
+            "access":"paid","updated_at":"2026-12-31","fields":[]}
+            """),
+            jsonResponse(json: #"{"rows":[{"id":"base-1","crew":4}],"next_cursor":null,"preview_limited":true}"#),
+        ])
+        let client = DataForStartupsClient(token: "dfs_tok", transport: transport)
+
+        let list = try await client.listDatasets()
+        XCTAssertEqual(list[0].id, "moon-bases")
+        XCTAssertEqual(list[0].schemaFamily.rawValue, "moon_base")
+        XCTAssertEqual(list[0].access.rawValue, "invite_only")
+
+        let encoded = try JSONEncoder().encode(list[0])
+        XCTAssertEqual(try JSONDecoder().decode(DatasetSummary.self, from: encoded), list[0])
+        let raw = try JSONDecoder().decode([String: JSONValue].self, from: encoded)
+        XCTAssertEqual(raw["schema_family"], "moon_base")
+
+        let description = try await client.describeDataset("moon-bases")
+        XCTAssertEqual(description.schemaFamily, .ugc)
+        XCTAssertEqual(description.access, .paid)
+
+        let page = try await client.queryDataset("moon-bases")
+        XCTAssertEqual(page.rows[0]["crew"], 4)
+        XCTAssertTrue(page.previewLimited)
     }
 
     func testQueryDirectoriesDecodesTypedRows() async throws {
@@ -343,6 +380,39 @@ final class DataForStartupsClientTests: XCTestCase {
         XCTAssertEqual(transport.requests.count, 2)
     }
 
+    func testQueryAllKeepsRowsWhenTheMonthRunsOut() async throws {
+        let firstPage = #"{"rows":[{"id":"row-1"},{"id":"row-2"}],"next_cursor":"cursor-2"}"#
+        for (code, checkout) in [("row_limit_reached", nil), ("seat_limit_reached", "https://app.example/upgrade")] {
+            var body: [String: JSONValue] = [
+                "error": .string(code),
+                "message": "You used the 300 rows of this month.",
+                "resets_at": "2027-01-01T00:00:00.000Z",
+            ]
+            body["checkout_url"] = checkout.map { .string($0) }
+            let transport = MockHTTPTransport(responses: [
+                jsonResponse(json: firstPage),
+                HTTPResponse(statusCode: 402, body: try JSONEncoder().encode(body)),
+            ])
+            let client = DataForStartupsClient(token: "dfs_tok", transport: transport)
+
+            do {
+                _ = try await client.queryAll(Datasets.angelInvestors)
+                XCTFail("Expected QueryAllError")
+            } catch let error as QueryAllError<[String: JSONValue]> {
+                XCTAssertEqual(error.rows.compactMap { $0["id"]?.stringValue }, ["row-1", "row-2"])
+                XCTAssertEqual(
+                    error.underlyingError as? DataForStartupsError,
+                    .paymentRequired(
+                        message: "You used the 300 rows of this month.",
+                        code: code,
+                        checkoutURL: checkout,
+                        resetsAt: "2027-01-01T00:00:00.000Z"
+                    )
+                )
+            }
+        }
+    }
+
     // MARK: - Error Mapping & Token Non-Leakage
 
     func test401And403NeverLeakTokenOrAuthorizationHeader() async {
@@ -414,11 +484,13 @@ final class DataForStartupsClientTests: XCTestCase {
             _ = try await client.queryDataset("startup-directories")
             XCTFail("Expected paymentRequired error")
         } catch let error as DataForStartupsError {
-            guard case .paymentRequired(let message, let checkoutURL) = error else {
+            guard case .paymentRequired(let message, let code, let checkoutURL, let resetsAt) = error else {
                 return XCTFail("Expected .paymentRequired, got \(error)")
             }
             XCTAssertEqual(message, "Free plan limit reached")
             XCTAssertEqual(checkoutURL, checkout)
+            XCTAssertEqual(code, "payment_required")
+            XCTAssertNil(resetsAt)
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
@@ -450,7 +522,7 @@ final class DataForStartupsClientTests: XCTestCase {
             _ = try await client.describeDataset("unknown-dataset")
             XCTFail("Expected notFound")
         } catch let error as DataForStartupsError {
-            XCTAssertEqual(error, .notFound(message: "Dataset does not exist"))
+            XCTAssertEqual(error, .notFound(message: "Dataset does not exist", code: "not_found"))
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
@@ -553,7 +625,7 @@ final class DataForStartupsClientTests: XCTestCase {
             _ = try await client.listDatasets()
             XCTFail("Expected fail-fast rateLimited error")
         } catch let error as DataForStartupsError {
-            guard case .rateLimited(let message, let retryAfter) = error else {
+            guard case .rateLimited(let message, let retryAfter, _) = error else {
                 return XCTFail("Expected .rateLimited, got \(error)")
             }
             XCTAssertEqual(message, "Rate limit exceeded")
@@ -590,7 +662,7 @@ final class DataForStartupsClientTests: XCTestCase {
             _ = try await client.exportDataset("startup-directories", request: ExportRequest(format: .csv))
             XCTFail("Expected rateLimited error")
         } catch let error as DataForStartupsError {
-            guard case .rateLimited(_, let retryAfter) = error else {
+            guard case .rateLimited(_, let retryAfter, _) = error else {
                 return XCTFail("Expected .rateLimited, got \(error)")
             }
             XCTAssertEqual(retryAfter, 1.0)

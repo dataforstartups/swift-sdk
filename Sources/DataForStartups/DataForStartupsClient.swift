@@ -135,6 +135,10 @@ public final class DataForStartupsClient: Sendable {
     ///
     /// Continues paging whenever `next_cursor` is non-empty and differs from the previous cursor,
     /// even if an intermediate page returns an empty `rows` array.
+    ///
+    /// - Throws: `QueryAllError<[String: JSONValue]>`, which has the rows of the pages before the
+    ///   one that failed. This is also how a query ends when the rows of the month run out: its
+    ///   `underlyingError` is then `.paymentRequired` with code `row_limit_reached`.
     public func queryAll(
         _ dataset: String,
         request: QueryRequest = QueryRequest()
@@ -143,6 +147,8 @@ public final class DataForStartupsClient: Sendable {
     }
 
     /// Iterates across all cursor-paginated pages of a dataset and decodes rows into `Row`.
+    ///
+    /// - Throws: `QueryAllError<Row>`, which has the rows of the pages before the one that failed.
     public func queryAll<Row: Decodable & Sendable>(
         _ dataset: String,
         request: QueryRequest = QueryRequest(),
@@ -153,7 +159,12 @@ public final class DataForStartupsClient: Sendable {
         var previousCursor = request.cursor
 
         while true {
-            let page = try await queryDataset(dataset, request: currentRequest, as: rowType)
+            let page: TypedQueryResponse<Row>
+            do {
+                page = try await queryDataset(dataset, request: currentRequest, as: rowType)
+            } catch {
+                throw QueryAllError(rows: allRows, underlyingError: error)
+            }
             allRows.append(contentsOf: page.rows)
 
             guard let nextCursor = page.nextCursor,
@@ -172,6 +183,9 @@ public final class DataForStartupsClient: Sendable {
     // MARK: - Exports
 
     /// Creates a CSV or JSON export (`POST /v1/datasets/{dataset}/export`).
+    ///
+    /// The link works for 15 minutes and 3 downloads. Exports need a paid plan, and every row in
+    /// the file counts against the month.
     ///
     /// Never automatically retried to avoid creating duplicate exports.
     public func exportDataset(
@@ -286,7 +300,7 @@ public final class DataForStartupsClient: Sendable {
     ) async throws -> HTTPResponse {
         var headers: [String: String] = [
             "Accept": "application/json",
-            "User-Agent": "dataforstartups-swift-sdk/0.1.0",
+            "User-Agent": "dataforstartups-swift-sdk/0.2.0",
         ]
 
         if bodyData != nil {
@@ -384,11 +398,16 @@ public final class DataForStartupsClient: Sendable {
         case 401, 403:
             return .authentication(message: sanitizedMessage, code: code)
         case 402:
-            return .paymentRequired(message: sanitizedMessage, checkoutURL: parsedBody?.checkoutURL)
+            return .paymentRequired(
+                message: sanitizedMessage,
+                code: code,
+                checkoutURL: parsedBody?.checkoutURL,
+                resetsAt: parsedBody?.resetsAt
+            )
         case 404:
-            return .notFound(message: sanitizedMessage)
+            return .notFound(message: sanitizedMessage, code: code)
         case 429:
-            return .rateLimited(message: sanitizedMessage, retryAfterSeconds: retryAfterSeconds)
+            return .rateLimited(message: sanitizedMessage, retryAfterSeconds: retryAfterSeconds, code: code)
         default:
             return .apiError(statusCode: response.statusCode, message: sanitizedMessage, code: code)
         }
